@@ -33,3 +33,33 @@ index 1ac5758..9a3553e 100644
              },
              'msvs_settings': {
                  # Specify this setting here to override a setting from somewhere
+diff --git a/node_modules/node-pty/src/win/conpty.cc b/node_modules/node-pty/src/win/conpty.cc
+--- a/node_modules/node-pty/src/win/conpty.cc
++++ b/node_modules/node-pty/src/win/conpty.cc
+@@ -74,6 +74,7 @@
+ }
+
+ struct ExitEvent {
++  int id;
+   int exit_code = 0;
+ };
+
+@@ -92,6 +93,9 @@
+       });
+   *th = std::thread([tsfn = std::move(tsfn), baton] {
+     auto callback = [](Napi::Env env, Napi::Function cb, ExitEvent *exit_event) {
++      // All mutations of ptyHandles belong on the JS thread. Two ConPTY
++      // waiters may finish simultaneously, including during renderer loss.
++      remove_pty_baton(exit_event->id);
+       cb.Call({Napi::Number::New(env, exit_event->exit_code)});
+       delete exit_event;
+     };
+@@ -103,7 +107,7 @@
+     GetExitCodeProcess(baton->hShell, (LPDWORD)(&exit_event->exit_code));
+     // Clean up handles
+     CloseHandle(baton->hShell);
+-    assert(remove_pty_baton(baton->id));
++    exit_event->id = baton->id;
+
+     auto status = tsfn.BlockingCall(exit_event, callback); // In main thread
+     switch (status) {

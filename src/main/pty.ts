@@ -13,7 +13,43 @@ const DEFAULT_ROWS = 30;
 // One pty per pane (keyed by a renderer-generated paneId) so a single window can
 // run many independent shells across tabs/splits. Each record remembers which
 // WebContents owns it, so all of a window's shells can be reaped when it closes.
-const ptys = new Map<string, { proc: pty.IPty; wcId: number }>();
+interface Pane {
+  wcId: number;
+  proc?: pty.IPty;
+  exitCode?: number;
+  attached: boolean;
+  output: string;
+}
+
+const ptys = new Map<string, Pane>();
+// A bounded, memory-only tail. Never persist terminal output or replay input.
+const OUTPUT_LIMIT = 256 * 1024;
+
+export function listPtys(wcId: number): string[] {
+  return [...ptys].filter(([, pane]) => pane.wcId === wcId).map(([id]) => id);
+}
+
+export function hasLivePty(wcId: number): boolean {
+  return [...ptys.values()].some((pane) => pane.wcId === wcId && pane.proc);
+}
+
+export function detachPtys(wcId: number, discardOutput = false): void {
+  for (const pane of ptys.values()) {
+    if (pane.wcId !== wcId) continue;
+    pane.attached = false;
+    if (discardOutput) pane.output = '';
+  }
+}
+
+function send(contents: WebContents, pane: Pane, channel: string, message: object): void {
+  if (!pane.attached || contents.isDestroyed()) return;
+  try {
+    contents.send(channel, message);
+  } catch {
+    // The renderer can disappear between the check and send.
+    pane.attached = false;
+  }
+}
 
 let detectedShell: string | null = null;
 
@@ -167,7 +203,7 @@ export function syncShortcutFile(shortcuts: Shortcut[]): string {
   try {
     // BOM: Windows PowerShell 5.1 reads a BOM-less file as ANSI, which would
     // mangle any non-ASCII character in a folder path.
-    writeFileSync(file, `﻿${buildShortcutScript(shortcuts)}`, 'utf8');
+    writeFileSync(file, `\uFEFF${buildShortcutScript(shortcuts)}`, 'utf8');
   } catch {
     // Best effort — a shell without shortcuts still works fine.
   }
@@ -185,9 +221,8 @@ function buildShellArgs(file: string, shortcutFile: string): string[] {
 }
 
 /**
- * Spawn a shell for one pane. Output and exit are pushed to that pane (tagged
- * with its paneId) on the owning renderer. Safe to call again for the same
- * paneId (e.g. after a dev reload) — any existing pty for it is killed first.
+ * Attach only after the new xterm has subscribed. Replaying and switching to
+ * live delivery happen in one main-process tick so output cannot fall in a gap.
  */
 export function spawnPty(
   paneId: string,
@@ -197,7 +232,19 @@ export function spawnPty(
   shellOverride?: string,
   shortcuts: Shortcut[] = [],
 ): void {
-  killPty(paneId);
+  const existing = ptys.get(paneId);
+  if (existing) {
+    if (existing.wcId !== contents.id || existing.attached) return;
+    existing.attached = true;
+    if (existing.output) {
+      send(contents, existing, IPC.PTY_DATA, { paneId, data: existing.output, replay: true });
+    }
+    if (existing.exitCode !== undefined) {
+      send(contents, existing, IPC.PTY_EXIT, { paneId, code: existing.exitCode });
+    }
+    // A hidden tab has no measured dimensions. Its first visible fit will resize it.
+    return;
+  }
 
   const file = resolveShellExecutable(shellOverride);
   // Write the script before spawning so the very first prompt already has them.
@@ -209,29 +256,36 @@ export function spawnPty(
     env: process.env as Record<string, string>,
   });
 
-  ptys.set(paneId, { proc, wcId: contents.id });
+  const pane: Pane = { proc, wcId: contents.id, attached: true, output: '' };
+  ptys.set(paneId, pane);
 
   proc.onData((data) => {
-    if (!contents.isDestroyed()) contents.send(IPC.PTY_DATA, { paneId, data });
+    if (ptys.get(paneId) !== pane) return;
+    pane.output += data;
+    // Trim in batches to avoid copying the whole tail on each keystroke.
+    if (pane.output.length > OUTPUT_LIMIT * 2) {
+      pane.output = pane.output.slice(-OUTPUT_LIMIT);
+    }
+    send(contents, pane, IPC.PTY_DATA, { paneId, data });
   });
 
   proc.onExit(({ exitCode }) => {
-    // kill() is asynchronous, so a pty killed during respawn/reload fires its
-    // exit on a later tick — by which point a replacement may already own this
-    // paneId's map slot. Only the currently-mapped pty may act on its own exit.
-    if (ptys.get(paneId)?.proc !== proc) return;
-    ptys.delete(paneId);
-    if (!contents.isDestroyed()) contents.send(IPC.PTY_EXIT, { paneId, code: exitCode });
+    // Keep the exit status until explicit tab close. A shell can die while
+    // the display is down, or between listPtys and the first resize.
+    if (ptys.get(paneId) !== pane) return;
+    pane.proc = undefined;
+    pane.exitCode = exitCode;
+    send(contents, pane, IPC.PTY_EXIT, { paneId, code: exitCode });
   });
 }
 
 export function writeToPty(paneId: string, data: string): void {
-  ptys.get(paneId)?.proc.write(data);
+  ptys.get(paneId)?.proc?.write(data);
 }
 
 export function resizePty(paneId: string, cols: number, rows: number): void {
   const entry = ptys.get(paneId);
-  if (!entry) return;
+  if (!entry?.proc) return;
   if (cols > 0 && rows > 0) {
     try {
       entry.proc.resize(cols, rows);
@@ -245,7 +299,7 @@ export function killPty(paneId: string): void {
   const entry = ptys.get(paneId);
   if (!entry) return;
   try {
-    entry.proc.kill();
+    entry.proc?.kill();
   } catch {
     // already gone
   }
@@ -254,13 +308,5 @@ export function killPty(paneId: string): void {
 
 /** Reap every shell owned by a window (call when its WebContents is destroyed). */
 export function killPtysForContents(wcId: number): void {
-  for (const [paneId, entry] of ptys) {
-    if (entry.wcId !== wcId) continue;
-    try {
-      entry.proc.kill();
-    } catch {
-      // already gone
-    }
-    ptys.delete(paneId);
-  }
+  for (const id of listPtys(wcId)) killPty(id);
 }

@@ -17,6 +17,9 @@ import { IPC } from '../shared/channels';
 import type { Settings, UpdateStatus, WindowControlAction } from '../shared/types';
 import {
   spawnPty,
+  detachPtys,
+  listPtys,
+  hasLivePty,
   writeToPty,
   resizePty,
   killPty,
@@ -68,6 +71,8 @@ if (gotSingleInstanceLock) {
 }
 
 let mainWindow: BrowserWindow | null = null;
+let activeId: string | undefined;
+let recovering = false;
 
 // ---- update state, mirrored to the renderer (title-bar pill + /update) ----
 // update-electron-app above owns the schedule (launch + every 10 min); these
@@ -176,9 +181,45 @@ function createWindow(): void {
   win.once('ready-to-show', () => revealWindow('ready-to-show'));
   setTimeout(() => revealWindow('timeout'), 3500);
 
+  let closing = false;
+  let failures: number[] = [];
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  win.on('close', () => {
+    closing = true;
+    clearTimeout(retry);
+  });
+  win.webContents.on('did-start-navigation', ({ isSameDocument, isMainFrame }) => {
+    if (isMainFrame && !isSameDocument) detachPtys(wcId);
+  });
   win.webContents.on('render-process-gone', (_e, details) => {
-    diag(`render-process-gone: ${details.reason}`);
-    console.error('[conduit] renderer process gone:', details.reason);
+    diag('render-process-gone: ' + details.reason + ' exit=' + details.exitCode +
+      ' tabs=' + listPtys(wcId).length + ' closing=' + closing);
+    if (closing || win.isDestroyed()) return;
+    recovering = true;
+    const now = Date.now();
+    failures = failures.filter((time) => now - time < 30000);
+    failures.push(now);
+    // If replay itself caused another exit, don't feed the same bytes back.
+    detachPtys(wcId, failures.length > 1);
+    const reload = () => {
+      if (!closing && !win.isDestroyed()) win.webContents.reload();
+    };
+    clearTimeout(retry);
+    if (failures.length <= 3) {
+      // On Windows node-pty drains output for 1s before reporting exit.
+      // Give simultaneous shell exits time to reach the tab inventory.
+      retry = setTimeout(reload, 1000 + 250 * failures.length);
+    } else {
+      void dialog.showMessageBox(win, {
+        type: 'warning',
+        message: 'Conduit could not restore the display.',
+        detail: 'Surviving shells are still running. Closing this window will stop them.',
+        buttons: ['Retry', 'Keep running'],
+        cancelId: 1,
+      }).then(({ response }) => {
+        if (response === 0) reload();
+      });
+    }
   });
   win.webContents.on('did-fail-load', (_e, code, desc, url) => {
     diag(`did-fail-load: ${code} ${desc} ${url}`);
@@ -205,6 +246,9 @@ function createWindow(): void {
   }
 
   win.on('closed', () => {
+    clearTimeout(retry);
+    activeId = undefined;
+    recovering = false;
     killPtysForContents(wcId);
     if (mainWindow === win) mainWindow = null;
   });
@@ -223,8 +267,14 @@ function registerIpc(): void {
     resizePty(m.paneId, m.cols, m.rows),
   );
   ipcMain.on(IPC.PTY_KILL, (_e, m: { paneId: string }) => killPty(m.paneId));
-  // A (re)loaded renderer reaps the shells it orphaned, before spawning new panes.
-  ipcMain.on(IPC.PTY_RESET, (e) => killPtysForContents(e.sender.id));
+  ipcMain.handle(IPC.PTY_LIST, (e) => {
+    const ids = listPtys(e.sender.id);
+    const state = { ids, activeId, recovering, live: hasLivePty(e.sender.id) };
+    if (recovering) diag('renderer recovered: tabs=' + ids.length);
+    recovering = false;
+    return state;
+  });
+  ipcMain.on(IPC.PTY_ACTIVE, (_e, id: string) => { activeId = id; });
 
   // ---- clipboard image: data URL for inline overlay, temp file for feeding a TUI ----
   ipcMain.handle(IPC.CLIPBOARD_IMAGE, () => getClipboardImage());

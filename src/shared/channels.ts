@@ -10,7 +10,8 @@ export const IPC = {
   PTY_WRITE: 'pty:write', // renderer -> main: keystrokes/pasted text { paneId, data }
   PTY_RESIZE: 'pty:resize', // renderer -> main: viewport resized { paneId, cols, rows }
   PTY_KILL: 'pty:kill', // renderer -> main: kill a shell { paneId } (tab closed)
-  PTY_RESET: 'pty:reset', // renderer -> main: reap all this window's shells (on (re)load)
+  PTY_LIST: 'pty:list', // invoke -> tabs held by this window
+  PTY_ACTIVE: 'pty:active', // renderer -> main: selected tab
   CLIPBOARD_IMAGE: 'clipboard:image', // invoke -> data URL | null
   CLIPBOARD_IMAGE_FILE: 'clipboard:image-file', // invoke -> temp file path | null
   CLIPBOARD_WRITE_TEXT: 'clipboard:write-text', // renderer -> main: copy text to clipboard

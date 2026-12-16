@@ -17,12 +17,15 @@ const api: TermBridge = {
   killPty(paneId) {
     ipcRenderer.send(IPC.PTY_KILL, { paneId });
   },
-  resetPtys() {
-    ipcRenderer.send(IPC.PTY_RESET);
+  listPtys() {
+    return ipcRenderer.invoke(IPC.PTY_LIST);
+  },
+  selectPty(paneId) {
+    ipcRenderer.send(IPC.PTY_ACTIVE, paneId);
   },
   onData(cb) {
-    const handler = (_e: IpcRendererEvent, m: { paneId: string; data: string }) =>
-      cb(m.paneId, m.data);
+    const handler = (_e: IpcRendererEvent, m: { paneId: string; data: string; replay?: boolean }) =>
+      cb(m.paneId, m.data, m.replay);
     ipcRenderer.on(IPC.PTY_DATA, handler);
     return () => ipcRenderer.removeListener(IPC.PTY_DATA, handler);
   },

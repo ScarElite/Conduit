@@ -14,7 +14,7 @@ import { ImageOverlay, type OverlayImage } from './ImageOverlay';
  * imports `electron` or `node-pty`.
  */
 export interface PtyApi {
-  onData(cb: (chunk: string) => void): () => void;
+  onData(cb: (chunk: string, replay?: boolean) => void): () => void;
   write(data: string): void;
   resize(cols: number, rows: number): void;
   onExit?(cb: (code: number) => void): () => void;
@@ -281,8 +281,20 @@ export function Terminal(props: TerminalProps) {
     };
 
     // ---- pty <-> terminal wiring ----
-    const offData = ptyApi.onData((d) => term.write(d));
+    // Historical terminal queries must never write replies to a live shell.
+    // xterm parses asynchronously, so keep the guard through its write callback.
+    let replaying = false;
+    let lastTitle: string | undefined;
+    const offData = ptyApi.onData((d, replay) => {
+      if (!replay) return term.write(d);
+      replaying = true;
+      term.write(d, () => {
+        replaying = false;
+        if (lastTitle !== undefined) propsRef.current.onTitle?.(lastTitle);
+      });
+    });
     const dataDisp = term.onData((d) => {
+      if (replaying) return;
       if (d === '\r') markLineSubmitted();
       // Clear "fresh prompt" only when a PRINTABLE character is typed (adds
       // content to the line). Ignore escape sequences — arrow keys, and crucially
@@ -293,7 +305,7 @@ export function Terminal(props: TerminalProps) {
       if (c0 >= 0x20 && c0 !== 0x7f) freshPromptRef.current = false;
       ptyApi.write(d);
     });
-    const binaryDisp = term.onBinary((d) => ptyApi.write(d));
+    const binaryDisp = term.onBinary((d) => { if (!replaying) ptyApi.write(d); });
     const offExit = ptyApi.onExit?.((code) => {
       term.write(`\r\n\x1b[2m[process exited with code ${code}]\x1b[0m\r\n`);
     });
@@ -303,8 +315,11 @@ export function Terminal(props: TerminalProps) {
     ptyApi.resize(term.cols, term.rows);
 
     // ---- terminal events ----
-    const titleDisp = term.onTitleChange((t) => propsRef.current.onTitle?.(t));
-    const bellDisp = term.onBell(() => propsRef.current.onBell?.());
+    const titleDisp = term.onTitleChange((t) => {
+      if (replaying) lastTitle = t;
+      else propsRef.current.onTitle?.(t);
+    });
+    const bellDisp = term.onBell(() => { if (!replaying) propsRef.current.onBell?.(); });
     const scrollDisp = term.onScroll(() => scheduleTick());
     const renderDisp = term.onRender(() => scheduleTick());
 
@@ -312,9 +327,10 @@ export function Terminal(props: TerminalProps) {
     const oscDisp = term.parser.registerOscHandler(133, (data) => {
       const parts = data.split(';');
       if (parts[0] === 'A') {
+        if (replaying) return true;
         atShellPromptRef.current = true; // shell is showing a fresh prompt
         freshPromptRef.current = true; // …and nothing typed on it yet
-      } else if (parts[0] === 'D') {
+      } else if (!replaying && parts[0] === 'D') {
         const exit = parseInt(parts[1] ?? '0', 10) || 0;
         const dur = parseInt(parts[2] ?? '0', 10) || 0;
         propsRef.current.onCommandFinished?.(exit, dur);
@@ -755,7 +771,6 @@ export function Terminal(props: TerminalProps) {
       searchRef.current = null;
     };
     // Intentionally run once: latest props are read via propsRef.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // ---- live theme / font updates ----
@@ -848,7 +863,6 @@ export function Terminal(props: TerminalProps) {
     input?.select();
     const q = searchQueryRef.current;
     if (q) searchRef.current?.findNext(q, { decorations: SEARCH_DECORATIONS, incremental: true });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchOpen]);
 
   // ---- slash command bar actions ----

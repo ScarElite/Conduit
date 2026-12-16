@@ -142,10 +142,11 @@ export interface TermBridge {
   resize(paneId: string, cols: number, rows: number): void;
   /** Kill a pane's shell (its tab/pane was closed). */
   killPty(paneId: string): void;
-  /** Reap every shell this window owns — call once on (re)load, before spawning panes. */
-  resetPtys(): void;
+  /** Reconnect to this window's tabs after the display reloads. */
+  listPtys(): Promise<{ ids: string[]; activeId?: string; recovering: boolean; live: boolean }>;
+  selectPty(paneId: string): void;
   /** Subscribe to every pane's shell output (cb receives the paneId). Returns unsubscribe. */
-  onData(cb: (paneId: string, data: string) => void): () => void;
+  onData(cb: (paneId: string, data: string, replay?: boolean) => void): () => void;
   /** Subscribe to every pane's shell exit (cb receives the paneId). Returns unsubscribe. */
   onExit(cb: (paneId: string, code: number) => void): () => void;
   /** Base64 PNG data URL for the clipboard image, or null if none. */

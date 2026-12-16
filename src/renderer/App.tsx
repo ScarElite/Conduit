@@ -35,7 +35,7 @@ function makeTabId(): string {
 function makePtyApi(paneId: string): PtyApi {
   let started = false;
   return {
-    onData: (cb) => window.term.onData((pid, d) => (pid === paneId ? cb(d) : undefined)),
+    onData: (cb) => window.term.onData((pid, d, replay) => (pid === paneId ? cb(d, replay) : undefined)),
     onExit: (cb) => window.term.onExit((pid, c) => (pid === paneId ? cb(c) : undefined)),
     write: (d) => window.term.write(paneId, d),
     resize: (cols, rows) => {
@@ -160,15 +160,23 @@ function TabStrip({
   );
 }
 
-export function App() {
+type Session = Awaited<ReturnType<typeof window.term.listPtys>>;
+
+export function App({ session }: { session: Session }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
   const [appVersion, setAppVersion] = useState('');
   const lastDing = useRef(0);
 
   // ---- tabs (one independent shell per tab) ----
-  const [tabs, setTabs] = useState<Tab[]>(() => [{ id: makeTabId(), title: 'Shell' }]);
-  const [activeTabId, setActiveTabId] = useState('');
+  const [tabs, setTabs] = useState<Tab[]>(() => {
+    const ids = [...session.ids];
+    if (!session.live) ids.push(makeTabId());
+    return ids.map((id) => ({ id, title: 'Shell' }));
+  });
+  const [activeTabId, setActiveTabId] = useState(
+    session.live ? session.activeId ?? '' : tabs[tabs.length - 1].id,
+  );
   // Stable PtyApi per tab id (created lazily, reaped when the tab closes).
   const ptyApisRef = useRef(new Map<string, PtyApi>());
   // Per-tab "was the shell working?" for the spinner -> idle completion ding.
@@ -224,7 +232,6 @@ export function App() {
     // "check on window open", alongside the updater's own 10-minute timer).
     void window.term.checkForUpdate().then(setUpdateStatus);
     return off;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   function runUpdateCommand() {
@@ -260,7 +267,7 @@ export function App() {
   // Window opacity follows the setting.
   useEffect(() => {
     if (settings) window.term.setOpacity(settings.windowOpacity);
-  }, [settings?.windowOpacity]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [settings?.windowOpacity]);
 
   // ---- shortcut edits reach shells that are already running ----
   // Main writes the shortcut script on save and the shell re-sources it at each
@@ -282,7 +289,7 @@ export function App() {
     // Re-save before nudging: the last keystroke's save may still be in flight,
     // and the shell must not re-read the file before main has rewritten it.
     void window.term.saveSettings(settings).then(() => setPromptRefreshToken((n) => n + 1));
-  }, [panelOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [panelOpen]);
 
   // Files dropped anywhere OUTSIDE a terminal pane (title bar, tab strip,
   // settings panel) are inert: Chromium's default is to navigate to the dropped
@@ -387,6 +394,18 @@ export function App() {
 
   // The active tab id, resilient to the initial empty state / a closed active tab.
   const activeId = tabs.some((t) => t.id === activeTabId) ? activeTabId : tabs[0]?.id ?? '';
+
+  useEffect(() => {
+    window.term.selectPty(activeId);
+  }, [activeId]);
+
+  useEffect(() => {
+    if (session.recovering) {
+      showUpdateToast(session.live
+        ? 'Display recovered. Check each tab for its process status.'
+        : 'Display recovered. No shells survived. Opened a new shell.', 10000);
+    }
+  }, [session]);
 
   function newTab() {
     const id = makeTabId();
